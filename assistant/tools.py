@@ -25,11 +25,21 @@ DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
 def _to_minutes(hhmm):
-    h, m = hhmm.split(":")
-    return int(h) * 60 + int(m)
+    parts = str(hhmm).strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid HH:MM time: {hhmm!r}")
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def _safe_minutes(hhmm, default=None):
+    try:
+        return _to_minutes(hhmm)
+    except (ValueError, TypeError, AttributeError):
+        return default
 
 
 def _to_hhmm(minutes):
+    minutes = int(minutes) % (24 * 60)
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
@@ -64,21 +74,35 @@ class Toolbox:
     # ------------------------------------------------------------------ data
     def _load_advisories(self):
         rows = []
+        date_formats = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y")
         with open(self.data_dir / "advisories.csv", newline="", encoding="utf-8") as fh:
             for row in csv.DictReader(fh):
-                try:
-                    date = dt.date.fromisoformat(row["date"].strip())
-                except ValueError:
+                raw_date = (row.get("date") or "").strip()
+                parsed_date = None
+                for fmt in date_formats:
+                    try:
+                        parsed_date = dt.datetime.strptime(raw_date, fmt).date()
+                        break
+                    except ValueError:
+                        continue
+                if parsed_date is None:
                     continue
+
+                raw_delay = (row.get("delay_minutes") or "0").strip()
+                try:
+                    delay_minutes = int(float(raw_delay)) if raw_delay else 0
+                except ValueError:
+                    delay_minutes = 0
+
                 rows.append({
-                    "date": date.isoformat(),
-                    "route": row["route"].strip().upper(),
-                    "status": row["status"].strip(),
-                    "from_time": row["from_time"].strip(),
-                    "to_time": row["to_time"].strip(),
-                    "delay_minutes": int(row["delay_minutes"] or 0),
-                    "restriction": row["restriction"].strip(),
-                    "note": row["note"].strip(),
+                    "date": parsed_date.isoformat(),
+                    "route": (row.get("route") or "").strip().upper(),
+                    "status": (row.get("status") or "").strip().lower(),
+                    "from_time": (row.get("from_time") or "00:00").strip() or "00:00",
+                    "to_time": (row.get("to_time") or "23:59").strip() or "23:59",
+                    "delay_minutes": delay_minutes,
+                    "restriction": (row.get("restriction") or "").strip(),
+                    "note": (row.get("note") or "").strip(),
                 })
         return rows
 
@@ -166,6 +190,9 @@ class Toolbox:
         d = self._parse_date(date)
         if d is None:
             return {"status": "error", "message": "date must be YYYY-MM-DD. Use resolve_date first."}
+        after_mins = _safe_minutes(after)
+        if after_mins is None:
+            return {"status": "error", "message": "after must be HH:MM."}
         route = self._route_between(a, b)
         if route is None:
             hubs = [g for g in sorted({e for r in self.routes.values() for e in r["ends"]})
@@ -174,32 +201,68 @@ class Toolbox:
                     "message": "No direct ferry. Plan two legs through an interchange ghat. "
                                f"Allow at least {self.min_transfer} minutes to change ferries.",
                     "interchanges": hubs}
-        day = DAY_NAMES[d.isoweekday() % 7]
+        day = DAY_NAMES[d.weekday()]
         limit = max(1, min(int(limit), 20))
-        found = []
+        date_str = d.isoformat()
+        day_advisories = self.get_advisory(date_str)["advisories"]
+
+        departures = []
+        suspended = []
         for dep in self.departures:
             if dep["from"] != a or dep["to"] != b or day not in dep["days"]:
                 continue
-            if dep["depart"] < after:
+            dep_mins = _safe_minutes(dep["depart"])
+            if dep_mins is None or dep_mins < after_mins:
                 continue
-            seats_held, tw_held = self._held(dep["departure_id"], d.isoformat())
-            found.append({
-                "departure_id": dep["departure_id"], "route": dep["route"],
-                "from": a, "to": b, "depart": dep["depart"], "arrive": dep["arrive"],
-                "vessel": dep["vessel"], "jetty": dep["jetty"],
+
+            seats_held, tw_held = self._held(dep["departure_id"], date_str)
+            matching = []
+            for adv in day_advisories:
+                if adv["route"] not in (dep["route"], "ALL"):
+                    continue
+                from_mins = _safe_minutes(adv["from_time"], 0)
+                to_mins = _safe_minutes(adv["to_time"], 24 * 60)
+                if from_mins <= dep_mins <= to_mins:
+                    matching.append(adv)
+
+            is_suspended = any(adv["status"] == "suspended" for adv in matching)
+            delays = [adv["delay_minutes"] for adv in matching if adv["status"] == "delayed"]
+            delay_minutes = max(delays) if delays else 0
+            two_wheelers_allowed = not any(adv["restriction"] == "no_two_wheelers" for adv in matching)
+            notes = [adv["note"] for adv in matching if adv.get("note")]
+            advisory_note = "; ".join(notes) if notes else None
+
+            entry = {
+                "departure_id": dep["departure_id"],
+                "route": dep["route"],
+                "from": a,
+                "to": b,
+                "depart": dep["depart"],
+                "arrive": dep["arrive"],
+                "vessel": dep["vessel"],
+                "jetty": dep["jetty"],
                 "seats_free": dep["seats"] - seats_held,
                 "two_wheeler_free": dep["two_wheeler_slots"] - tw_held,
-            })
-        # TODO (feature F1): apply self.get_advisory(...) to every departure:
-        #   - suspended  -> leave it out of "departures" and list it under "suspended"
-        #   - delayed    -> "status": "delayed", "delay_minutes": n, "expected_depart": "HH:MM"
-        #   - otherwise  -> "status": "on_time", "delay_minutes": 0, "expected_depart" = depart
-        #   - restriction no_two_wheelers -> "two_wheelers_allowed": False (else True)
-        #   - "advisory_note": the note text, or None
-        # An advisory applies when its from_time <= depart <= to_time.
-        found.sort(key=lambda x: x["depart"])
-        return {"status": "ok", "date": d.isoformat(), "weekday": day,
-                "departures": found[:limit], "suspended": []}
+                "status": "delayed" if delay_minutes > 0 else "on_time",
+                "delay_minutes": delay_minutes,
+                "expected_depart": _to_hhmm(dep_mins + delay_minutes) if delay_minutes > 0 else dep["depart"],
+                "two_wheelers_allowed": two_wheelers_allowed,
+                "advisory_note": advisory_note,
+            }
+            if is_suspended:
+                suspended.append(entry)
+            else:
+                departures.append(entry)
+
+        departures.sort(key=lambda x: x["depart"])
+        suspended.sort(key=lambda x: x["depart"])
+        return {
+            "status": "ok",
+            "date": date_str,
+            "weekday": day,
+            "departures": departures[:limit],
+            "suspended": suspended,
+        }
 
     def get_advisory(self, date, route=None):
         """Service advisories (fog delays, suspensions, restrictions) for a date."""
@@ -221,7 +284,7 @@ class Toolbox:
             return {"status": "error", "message": "date must be YYYY-MM-DD."}
         counts = dict(adults=adults, students=students, seniors=seniors, children_under_5=children_under_5,
                       two_wheelers=two_wheelers, bicycles=bicycles)
-        if any((not isinstance(v, int)) or v < 0 for v in counts.values()):
+        if any((not isinstance(v, int)) or isinstance(v, bool) or v < 0 for v in counts.values()):
             return {"status": "error", "message": "All counts must be whole numbers, 0 or more."}
         paying = adults + students + seniors
         if paying == 0:
@@ -231,7 +294,8 @@ class Toolbox:
         r = dep["route"]
         base = self.fares["adult"][r]
         half = math.ceil(base / 2)
-        student_fare = half
+        no_concession = (d.weekday() == 6) or (d.isoformat() in self.holidays)
+        student_fare = base if no_concession else half
         lines = []
         if adults:
             lines.append({"item": "adult", "count": adults, "each": base})
@@ -241,7 +305,7 @@ class Toolbox:
             lines.append({"item": "senior (60+)", "count": seniors, "each": half})
         if children_under_5:
             lines.append({"item": "child under 5", "count": children_under_5, "each": 0})
-        if dep["depart"] >= "19:00":
+        if _safe_minutes(dep["depart"], 0) >= _to_minutes("19:00"):
             lines.append({"item": "night surcharge", "count": paying, "each": 5})
         if two_wheelers:
             lines.append({"item": "two-wheeler", "count": two_wheelers, "each": self.fares["two_wheeler"][r]})
@@ -271,10 +335,15 @@ class Toolbox:
             return {"status": "error", "message": "Unknown departure_id or bad date."}
         if DAY_NAMES[d.weekday()] not in dep["days"]:
             return {"status": "error", "message": f"{dep['departure_id']} does not run on {DAY_NAMES[d.weekday()]}."}
-        if not isinstance(passengers, int) or passengers < 1 or passengers > 6:
+        if not isinstance(passengers, int) or isinstance(passengers, bool) or passengers < 1 or passengers > 6:
             return {"status": "error", "message": "A hold is for 1 to 6 passengers."}
+        if not isinstance(two_wheelers, int) or isinstance(two_wheelers, bool) or two_wheelers < 0:
+            return {"status": "error", "message": "two_wheelers must be 0 or more."}
+        dep_mins = _safe_minutes(dep["depart"], 0)
         for adv in self.get_advisory(d.isoformat(), dep["route"])["advisories"]:
-            if adv["from_time"] <= dep["depart"] <= adv["to_time"]:
+            from_mins = _safe_minutes(adv["from_time"], 0)
+            to_mins = _safe_minutes(adv["to_time"], 24 * 60)
+            if from_mins <= dep_mins <= to_mins:
                 if adv["status"] == "suspended":
                     return {"status": "error", "message": f"This departure is suspended: {adv['note']}"}
                 if adv["restriction"] == "no_two_wheelers" and two_wheelers:
@@ -282,6 +351,8 @@ class Toolbox:
         seats_held, tw_held = self._held(dep["departure_id"], d.isoformat())
         if seats_held + passengers > dep["seats"]:
             return {"status": "error", "message": f"Only {dep['seats'] - seats_held} seats left."}
+        if two_wheelers and tw_held + two_wheelers > dep["two_wheeler_slots"]:
+            return {"status": "error", "message": f"Only {dep['two_wheeler_slots'] - tw_held} two-wheeler slot(s) left."}
         n = len(self.holds) + 1
         code = "H" + hashlib.sha1(f"{dep['departure_id']}|{d.isoformat()}|{n}".encode()).hexdigest()[:5].upper()
         self.holds.append({"hold_code": code, "departure_id": dep["departure_id"], "date": d.isoformat(),

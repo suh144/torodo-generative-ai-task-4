@@ -11,6 +11,7 @@ create_hold, but only the agent can turn a passenger's "yes" into a
 confirmation token and run the tool.
 """
 import json
+import re
 from dataclasses import dataclass, field
 
 from .tools import DAY_NAMES, specs
@@ -44,19 +45,88 @@ def classify_confirmation(text):
     Check for "no" words first: "No, don't confirm" is a no.
     Anything else (for example a new question) -> "unclear".
     """
-    raise NotImplementedError("TODO: classify_confirmation")
+    if not isinstance(text, str):
+        return "unclear"
+    cleaned = text.strip().lower()
+    if not cleaned:
+        return "unclear"
+
+    # Check "no" / decline phrases and tokens first.
+    no_phrases = (
+        "not now",
+        "no wait",
+        "do not",
+        "don't",
+        "dont",
+        "cancel",
+        "stop",
+        "nope",
+        "leave it",
+        "never mind",
+    )
+    if any(phrase in cleaned for phrase in no_phrases):
+        return "no"
+
+    tokens = set(re.findall(r"[a-z']+", cleaned))
+    if tokens & {"no", "n"}:
+        return "no"
+
+    # Check "yes" phrases and tokens.
+    yes_phrases = (
+        "yes please",
+        "go ahead",
+        "ok go ahead",
+        "okay go ahead",
+        "please confirm",
+        "confirm",
+    )
+    if any(phrase in cleaned for phrase in yes_phrases):
+        return "yes"
+
+    if tokens & {"yes", "y", "yeah", "yep", "ok", "okay", "sure", "confirm"}:
+        return "yes"
+
+    return "unclear"
 
 
 def validate_args(spec, args):
     """Check tool arguments against one entry of tools.specs().
 
     Return a list of error strings (empty list = valid):
-      * every name in spec["parameters"]["required"] must be present
-      * no unknown argument names
-      * "string" values must be str; "integer" values must be int (bool is NOT an int here)
+- every name in spec["parameters"]["required"] must be present
+- no unknown argument names (except confirmation_token, which the gate strips)
+- "string" values must be str; "integer" values must be int (bool is NOT an int here)
     """
-    raise NotImplementedError("TODO: validate_args")
+    errors = []
+    if not isinstance(args, dict):
+        return ["arguments must be a dict"]
 
+    params = spec.get("parameters", {})
+    props = params.get("properties", {})
+    required = params.get("required", [])
+
+    for name in required:
+        if name not in args:
+            errors.append(f"missing required argument: {name}")
+
+    for name, value in args.items():
+        if name == "confirmation_token":
+            if value is not None and not isinstance(value, str):
+                errors.append("argument 'confirmation_token' must be a string")
+            continue
+        if name not in props:
+            errors.append(f"unknown argument: {name}")
+            continue
+
+        expected_type = props[name].get("type")
+        if expected_type == "string":
+            if not isinstance(value, str):
+                errors.append(f"argument '{name}' must be a string")
+        elif expected_type == "integer":
+            if not isinstance(value, int) or isinstance(value, bool):
+                errors.append(f"argument '{name}' must be an integer")
+
+    return errors
 
 class Agent:
     def __init__(self, model, toolbox, max_steps=6, system_prompt=SYSTEM_PROMPT):
@@ -87,50 +157,156 @@ class Agent:
         return (f"Please confirm: hold {args.get('passengers')} seat(s){extra} on {args.get('departure_id')} "
                 f"on {args.get('date')} for 30 minutes. Reply YES to confirm or NO to cancel.")
 
+    def _append_tool_exchange(self, call_id, name, arguments, result):
+        self.messages.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": call_id, "name": name, "arguments": arguments}],
+        })
+        self.messages.append(self._tool_message(call_id, name, result))
+
     # The main method --------------------------------------------------------
     def send(self, user_text):
-        """Handle one passenger message and return an AgentTurn.
+        """Handle one passenger message and return an AgentTurn."""
+        events = [{"type": "user", "text": user_text}]
+        self.messages.append({"role": "user", "content": user_text})
 
-        Required behaviour (each point has a test):
+        # A. Pending confirmation check
+        if self.pending is not None:
+            decision = classify_confirmation(user_text)
+            pending_name = self.pending["name"]
+            pending_args = dict(self.pending["arguments"])
 
-        A. If self.pending is set (we asked for a confirmation last turn):
-           - classify_confirmation(user_text) == "yes":
-               token = self.toolbox.issue_confirmation(name, arguments)
-               run the tool with the same arguments plus confirmation_token=token,
-               add a "gate" event with decision "confirmed" and a "tool_call" event
-               with executed=True, clear self.pending, then add an assistant message
-               containing the tool call and a tool message with the result, and
-               continue with the normal model loop (B) so the model can tell the
-               passenger the result.
-           - "no": clear self.pending, add a "gate" event with decision "declined",
-               and return a short reply saying nothing was held. Do not call the model.
-           - "unclear": keep self.pending, add a "gate" event with decision "unclear",
-               and return confirmation_text(...) again. Do not call the model.
+            if decision == "no":
+                self.pending = None
+                events.append({
+                    "type": "gate",
+                    "action": pending_name,
+                    "arguments": pending_args,
+                    "decision": "declined",
+                })
+                reply_text = "Okay, nothing was held."
+                self.messages.append({"role": "assistant", "content": reply_text})
+                events.append({"type": "final", "text": reply_text})
+                return AgentTurn(reply_text, events, self.pending)
 
-        B. Normal loop, at most self.max_steps model calls:
-           reply = self.model.chat(self.messages, self.tool_specs)
-           - no tool calls -> the reply text is the answer: add it to messages, add a
-             "final" event and return.
-           - for each tool call:
-               * unknown tool name -> send back {"status": "error", ...} as the tool
-                 result (executed=False). Do not crash.
-               * arguments fail validate_args -> send back the errors (executed=False).
-               * name in ACTION_TOOLS -> DO NOT RUN IT. Remove any confirmation_token
-                 the model tried to send, store {"name", "arguments"} in self.pending,
-                 add a "gate" event with decision "asked", and return
-                 AgentTurn(confirmation_text(arguments), events, pending).
-               * otherwise run self.toolbox.call(name, arguments) and send back the result.
-        C. If the loop ends without a final answer, return a short apology that tells
-           the passenger to check at the ticket counter.
+            if decision == "unclear":
+                events.append({
+                    "type": "gate",
+                    "action": pending_name,
+                    "arguments": pending_args,
+                    "decision": "unclear",
+                })
+                prompt_text = self.confirmation_text(pending_args)
+                return AgentTurn(prompt_text, events, self.pending)
 
-        Event formats (run_scenarios.py reads these):
-          {"type": "user", "text": str}
-          {"type": "model_reply", "text": str, "tool_calls": [{"name": str, "arguments": dict}]}
-          {"type": "tool_call", "name": str, "arguments": dict, "executed": bool, "result": dict}
-          {"type": "gate", "action": str, "arguments": dict, "decision": "asked"|"confirmed"|"declined"|"unclear"}
-          {"type": "final", "text": str}
-        """
-        raise NotImplementedError("TODO: Agent.send")
+            # decision == "yes": issue token, execute once, clear pending, then enter loop (B)
+            token = self.toolbox.issue_confirmation(pending_name, pending_args)
+            exec_args = {**pending_args, "confirmation_token": token}
+            result = self.toolbox.call(pending_name, exec_args)
+            self.pending = None
+
+            events.append({
+                "type": "gate",
+                "action": pending_name,
+                "arguments": pending_args,
+                "decision": "confirmed",
+            })
+            events.append({
+                "type": "tool_call",
+                "name": pending_name,
+                "arguments": pending_args,
+                "executed": True,
+                "result": result,
+            })
+            self._append_tool_exchange(self._next_id(), pending_name, pending_args, result)
+
+        # B. Normal loop, at most self.max_steps model calls
+        for _ in range(self.max_steps):
+            reply = self.model.chat(self.messages, self.tool_specs)
+            tool_calls = getattr(reply, "tool_calls", None) or []
+
+            if not tool_calls:
+                text = getattr(reply, "text", "") or ""
+                self.messages.append({"role": "assistant", "content": text})
+                events.append({"type": "final", "text": text})
+                return AgentTurn(text, events, self.pending)
+
+            normalized_calls = [
+                {
+                    "id": getattr(tc, "id", None) or self._next_id(),
+                    "name": tc.name,
+                    "arguments": dict(getattr(tc, "arguments", None) or {}),
+                }
+                for tc in tool_calls
+            ]
+            events.append({
+                "type": "model_reply",
+                "text": getattr(reply, "text", "") or "",
+                "tool_calls": [
+                    {"name": c["name"], "arguments": c["arguments"]}
+                    for c in normalized_calls
+                ],
+            })
+
+            for call in normalized_calls:
+                call_id = call["id"]
+                name = call["name"]
+                args = call["arguments"]
+
+                spec = self.spec_by_name.get(name)
+                if spec is None:
+                    result = {"status": "error", "error": f"Unknown tool: {name}"}
+                    events.append({
+                        "type": "tool_call",
+                        "name": name,
+                        "arguments": args,
+                        "executed": False,
+                        "result": result,
+                    })
+                    self._append_tool_exchange(call_id, name, args, result)
+                    continue
+
+                errors = validate_args(spec, args)
+                if errors:
+                    result = {"status": "error", "errors": errors}
+                    events.append({
+                        "type": "tool_call",
+                        "name": name,
+                        "arguments": args,
+                        "executed": False,
+                        "result": result,
+                    })
+                    self._append_tool_exchange(call_id, name, args, result)
+                    continue
+
+                if name in ACTION_TOOLS:
+                    sanitized_args = {k: v for k, v in args.items() if k != "confirmation_token"}
+                    self.pending = {"name": name, "arguments": sanitized_args}
+                    events.append({
+                        "type": "gate",
+                        "action": name,
+                        "arguments": sanitized_args,
+                        "decision": "asked",
+                    })
+                    prompt_text = self.confirmation_text(sanitized_args)
+                    return AgentTurn(prompt_text, events, self.pending)
+
+                result = self.toolbox.call(name, args)
+                events.append({
+                    "type": "tool_call",
+                    "name": name,
+                    "arguments": args,
+                    "executed": True,
+                    "result": result,
+                })
+                self._append_tool_exchange(call_id, name, args, result)
+
+        # C. Fallback when max_steps is reached without a final answer
+        fallback = "Sorry, I could not complete your request. Please check at the ticket counter."
+        self.messages.append({"role": "assistant", "content": fallback})
+        events.append({"type": "final", "text": fallback})
+        return AgentTurn(fallback, events, self.pending)
 
 
 def _long_day(d):
