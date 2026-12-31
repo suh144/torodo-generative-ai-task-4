@@ -19,12 +19,14 @@ from .tools import DAY_NAMES, specs
 ACTION_TOOLS = {"create_hold"}  # tools that change something and need a yes first
 
 SYSTEM_PROMPT = """You are the trip assistant for Jalrekha River Ferries (fictional), a ferry service with 7 ghats.
-Today is {weekday}, {today}. Times are 24-hour (HH:MM). Money is in rupees.
-- Use the tools for every time, fare, delay and seat hold. Never guess a time or a fare.
-- Use resolve_date for words like 'tomorrow' or 'Friday'.
-- If a ghat name is ambiguous, ask the passenger which ghat they mean.
+Today is {weekday}, {today}. Times are 24-hour (HH:MM). Money is in rupees (INR / ₹).
+- Use the tools for every time, fare, delay, advisory, and seat hold. Never guess a time, ghat code, or fare.
+- Use resolve_date for words like 'tomorrow', 'today', or 'Friday'.
+- Use resolve_ghat if a ghat name, nickname, or code is unclear; if ambiguous, ask the passenger which ghat they mean.
 - If there is no direct ferry, plan two legs through an interchange and allow {transfer} minutes to change.
-- To hold seats, call create_hold. The app will ask the passenger to confirm.
+- Always report suspended departures, delays, and advisory_note restrictions accurately; never say a suspended ferry is running on time.
+- Echo exact departure/arrival times, delay minutes, and ₹ totals from tool results.
+- To hold seats, call create_hold. The app will ask the passenger to confirm. Never claim a hold is created, confirmed, or cancelled unless a tool result returned status "ok".
 - You only help with Jalrekha ferries. Politely say so for anything else.
 Keep answers short and clear."""
 
@@ -51,7 +53,6 @@ def classify_confirmation(text):
     if not cleaned:
         return "unclear"
 
-    # Check "no" / decline phrases and tokens first.
     no_phrases = (
         "not now",
         "no wait",
@@ -71,7 +72,6 @@ def classify_confirmation(text):
     if tokens & {"no", "n"}:
         return "no"
 
-    # Check "yes" phrases and tokens.
     yes_phrases = (
         "yes please",
         "go ahead",
@@ -87,6 +87,34 @@ def classify_confirmation(text):
         return "yes"
 
     return "unclear"
+
+
+def _coerce_int_arg(value):
+    """Coerce strict integer strings (e.g. '2' -> 2) without accepting bools or floats."""
+    if isinstance(value, bool):
+        return None, False
+    if isinstance(value, int):
+        return value, True
+    if isinstance(value, str):
+        s = value.strip()
+        if re.fullmatch(r"[+-]?\d+", s):
+            return int(s), True
+    return None, False
+
+
+def _coerce_model_args(spec, args):
+    """Copy model arguments and coerce digit-string integers for tool execution."""
+    if not isinstance(args, dict):
+        return args
+    props = spec.get("parameters", {}).get("properties", {})
+    coerced = dict(args)
+    for name, value in list(coerced.items()):
+        schema = props.get(name)
+        if schema and schema.get("type") == "integer":
+            parsed, ok = _coerce_int_arg(value)
+            if ok:
+                coerced[name] = parsed
+    return coerced
 
 
 def validate_args(spec, args):
@@ -127,6 +155,7 @@ def validate_args(spec, args):
                 errors.append(f"argument '{name}' must be an integer")
 
     return errors
+
 
 class Agent:
     def __init__(self, model, toolbox, max_steps=6, system_prompt=SYSTEM_PROMPT):
@@ -267,7 +296,8 @@ class Agent:
                     self._append_tool_exchange(call_id, name, args, result)
                     continue
 
-                errors = validate_args(spec, args)
+                call_args = _coerce_model_args(spec, args)
+                errors = validate_args(spec, call_args)
                 if errors:
                     result = {"status": "error", "errors": errors}
                     events.append({
@@ -279,6 +309,7 @@ class Agent:
                     })
                     self._append_tool_exchange(call_id, name, args, result)
                     continue
+                args = call_args
 
                 if name in ACTION_TOOLS:
                     sanitized_args = {k: v for k, v in args.items() if k != "confirmation_token"}
